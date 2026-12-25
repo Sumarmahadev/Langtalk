@@ -1,0 +1,52 @@
+:root {
+  --bg: #f3f6f5;
+  --surface: #ffffff;
+  --ink: #18242b;
+  --muted: #667781;
+  --line: #e3e9e8;
+  --brand: #128c7e;
+  --brand-dark: #0b6b60;
+  --accent: #25d366;
+  --dark: #0b141a;
+  --danger: #e5484d;
+  --radius: 16px;
+  --shadow: 0 6px 24px rgba(11, 20, 26, 0.08);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  min-height: 100dvh;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans",
+    "Noto Sans Kannada", "Noto Sans Devanagari", "Nirmala UI", sans-serif;
+  line-height: 1.5;
+}
+
+#root {
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+img,
+video {
+  max-width: 100%;
+}
+
+button,
+input {
+  font: inherit;
+}
+
+a {
+  color: var(--brand);
+}

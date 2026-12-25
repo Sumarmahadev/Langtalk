@@ -1,0 +1,573 @@
+import asyncio
+import json
+import os
+import re
+import time
+from typing import Optional
+
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+import psycopg2
+from psycopg2.extras import RealDictCursor
+
+load_dotenv()  # must run before security/translator read their settings
+
+from security import (  # noqa: E402
+    create_token,
+    fake_verify,
+    hash_password,
+    password_too_long,
+    username_from_token,
+    verify_password,
+)
+from translator import SUPPORTED_LANGUAGES, translate_text  # noqa: E402
+
+app = FastAPI()
+
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.getenv(
+        "ALLOWED_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,"
+        "https://localhost:5173,https://127.0.0.1:5173",
+    ).split(",")
+    if o.strip()
+]
+
+# CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def get_connection():
+    return psycopg2.connect(
+        host=os.getenv("DB_HOST", "localhost"),
+        user=os.getenv("DB_USER", "postgres"),
+        password=os.getenv("DB_PASS"),
+        dbname=os.getenv("DB_NAME", "langtalk"),
+        port=int(os.getenv("DB_PORT", "5432")),
+    )
+
+
+class RegisterRequest(BaseModel):
+    username: str
+    password: str
+    language: str = "en"
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+class LanguageRequest(BaseModel):
+    username: str
+    language: str
+
+class FriendRequest(BaseModel):
+    from_user: str
+    to_user: str
+
+class AcceptRequest(BaseModel):
+    from_user: str
+    to_user: str
+
+
+# ---------- who is calling? ----------
+def current_user(authorization: Optional[str] = Header(default=None)) -> str:
+    """The logged-in username, taken from the login token (never from the body)."""
+    if authorization and authorization.lower().startswith("bearer "):
+        name = username_from_token(authorization[7:].strip())
+        if name:
+            return name
+    raise HTTPException(status_code=401, detail="Please log in again")
+
+
+def ensure_self(user: str, claimed: str):
+    """The name sent in the request must be the logged-in user."""
+    if user != claimed:
+        raise HTTPException(status_code=403, detail="Not allowed")
+
+
+# ---------- slow down password guessing ----------
+MAX_FAILS = 10
+FAIL_WINDOW = 300  # seconds
+failed_logins = {}  # username -> [timestamps]
+
+
+def check_login_allowed(username: str):
+    now = time.time()
+    recent = [t for t in failed_logins.get(username, []) if now - t < FAIL_WINDOW]
+    if recent:
+        failed_logins[username] = recent
+    else:
+        failed_logins.pop(username, None)
+    if len(recent) >= MAX_FAILS:
+        raise HTTPException(
+            status_code=429, detail="Too many wrong attempts. Try again in a few minutes."
+        )
+
+
+def record_failed_login(username: str):
+    if len(failed_logins) > 5000:
+        failed_logins.clear()
+    failed_logins.setdefault(username, []).append(time.time())
+
+
+# letters of any language are fine (Kannada, Hindi...); characters that break URLs are not
+USERNAME_RE = re.compile(r"^[^\s/\\?#%\x00-\x1f]{1,30}$")
+
+# ✅ WebSocket Connections
+connections = {}
+# username -> language code ("kn", "hi", "en"...), used to translate captions
+languages = {}
+background_tasks = set()
+
+
+def load_language(username: str) -> str:
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT language FROM users WHERE username=%s", (username,))
+        row = cursor.fetchone()
+        return row[0] if row and row[0] else "en"
+    finally:
+        cursor.close()
+        conn.close()
+
+
+async def send_caption(sender: str, receiver: str, message: dict):
+    """Translate what `sender` said into `receiver`'s language and send it."""
+    text = str(message.get("text", "")).strip()[:500]
+    if not text:
+        return
+    src = languages.get(sender, "en")
+    dst = languages.get(receiver, "en")
+
+    # translation can be slow (network or AI model), so run it in a thread
+    translated, ok = await asyncio.to_thread(translate_text, text, src, dst)
+
+    target = connections.get(receiver)
+    if target is None:
+        return
+    try:
+        await target.send_text(json.dumps({
+            "type": "caption",
+            "from": sender,
+            "id": message.get("id"),
+            "original": text,
+            "translated": translated,
+            "ok": ok,
+            "src": src,
+            "dst": dst,
+        }))
+    except Exception:
+        pass
+
+
+async def close_quietly(websocket: WebSocket, code: int):
+    try:
+        await websocket.close(code=code)
+    except Exception:
+        pass
+
+
+@app.websocket("/ws/{username}")
+async def websocket_endpoint(websocket: WebSocket, username: str):
+    await websocket.accept()
+
+    # The first message must be {"type":"auth","token":"..."} for this username.
+    # (The token is sent as a message, not in the URL, so it is not written to logs.)
+    try:
+        first = json.loads(await asyncio.wait_for(websocket.receive_text(), timeout=10))
+    except (asyncio.TimeoutError, json.JSONDecodeError, WebSocketDisconnect) as err:
+        print(f"🔒 WebSocket for {username} ended before login ({type(err).__name__})")
+        await close_quietly(websocket, 4401)
+        return
+    token_owner = (
+        username_from_token(first.get("token"))
+        if isinstance(first, dict) and first.get("type") == "auth"
+        else None
+    )
+    if token_owner != username:
+        if not isinstance(first, dict) or first.get("type") != "auth":
+            why = "first message was not a login message"
+        elif not first.get("token"):
+            why = "no login token was sent (log in again)"
+        elif token_owner is None:
+            why = "login token is invalid or expired (log in again)"
+        else:
+            why = f"token belongs to {token_owner}, not {username}"
+        print(f"🔒 WebSocket rejected for {username}: {why}")
+        await close_quietly(websocket, 4401)
+        return
+
+    connections[username] = websocket  # a newer connection replaces an older one
+    try:
+        languages[username] = await asyncio.to_thread(load_language, username)
+    except Exception as err:
+        print(f"⚠️ Could not load language for {username}: {err}")
+        languages.setdefault(username, "en")
+    print(f"✅ {username} connected ({languages[username]})")
+    try:
+        await websocket.send_text(json.dumps({"type": "auth_ok"}))
+        while True:
+            data = await websocket.receive_text()
+            try:
+                message = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(message, dict) or message.get("type") in ("ping", "auth"):
+                continue
+
+            to_user = message.get("to")
+            if not to_user:
+                continue
+
+            # Never trust the sender name sent by the client
+            message["from"] = username
+
+            target = connections.get(to_user)
+            if target is None:
+                await websocket.send_text(
+                    json.dumps({"type": "peer_offline", "from": to_user})
+                )
+                continue
+
+            # Speech heard by the speaker's browser: translate, then send as a caption
+            if message.get("type") == "speech":
+                task = asyncio.create_task(send_caption(username, to_user, message))
+                background_tasks.add(task)
+                task.add_done_callback(background_tasks.discard)
+                continue
+
+            try:
+                await target.send_text(json.dumps(message))
+            except Exception:
+                connections.pop(to_user, None)
+                await websocket.send_text(
+                    json.dumps({"type": "peer_offline", "from": to_user})
+                )
+    except WebSocketDisconnect:
+        pass
+    finally:
+        print(f"🔌 {username} disconnected")
+        # Only remove OUR socket, so a stale socket closing does not delete a newer one
+        if connections.get(username) is websocket:
+            del connections[username]
+
+
+@app.post("/register")
+def register(data: RegisterRequest):
+    username = data.username.strip()
+    if not USERNAME_RE.match(username):
+        raise HTTPException(
+            status_code=400,
+            detail="Username can be up to 30 characters, with no spaces or / \\ ? # %",
+        )
+    if not data.password:
+        raise HTTPException(status_code=400, detail="Password is required")
+    if password_too_long(data.password):
+        raise HTTPException(status_code=400, detail="Password is too long (max 72 characters)")
+    if data.language not in SUPPORTED_LANGUAGES:
+        raise HTTPException(status_code=400, detail="Unsupported language")
+
+    hashed = hash_password(data.password)
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT 1 FROM users WHERE username=%s", (username,))
+        if cursor.fetchone():
+            raise HTTPException(status_code=400, detail="Username already exists")
+        cursor.execute(
+            "INSERT INTO users (username, password, language) VALUES (%s, %s, %s)",
+            (username, hashed, data.language),
+        )
+        conn.commit()
+        return {"message": "User registered successfully"}
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@app.post("/login")
+def login(data: LoginRequest):
+    check_login_allowed(data.username)
+    conn = get_connection()
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
+    try:
+        cursor.execute("SELECT * FROM users WHERE username=%s", (data.username,))
+        user = cursor.fetchone()
+        if not user:
+            fake_verify()
+            record_failed_login(data.username)
+            raise HTTPException(status_code=401, detail="Invalid credentials")
+
+        ok, needs_upgrade = verify_password(data.password, user["password"])
+        if not ok:
+            record_failed_login(data.username)
+            raise HTTPException(status_code=401, detail="Invalid credentials")
+
+        failed_logins.pop(data.username, None)
+
+        if needs_upgrade:
+            # old account with a plain-text password: store a hash instead
+            try:
+                cursor.execute(
+                    "UPDATE users SET password=%s WHERE id=%s",
+                    (hash_password(data.password), user["id"]),
+                )
+                conn.commit()
+                print(f"🔒 Upgraded password storage for {user['username']}")
+            except psycopg2.Error as err:
+                conn.rollback()
+                print(
+                    "⚠️ Could not store the password hash. Run: "
+                    "ALTER TABLE users ALTER COLUMN password TYPE VARCHAR(255);  "
+                    f"({err})"
+                )
+
+        return {
+            "user": user["username"],
+            "id": user["id"],
+            "language": user.get("language") or "en",
+            "token": create_token(user["username"]),
+        }
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@app.post("/set-language")
+def set_language(data: LanguageRequest, user: str = Depends(current_user)):
+    ensure_self(user, data.username)
+    if data.language not in SUPPORTED_LANGUAGES:
+        raise HTTPException(status_code=400, detail="Unsupported language")
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "UPDATE users SET language=%s WHERE username=%s",
+            (data.language, data.username),
+        )
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="User not found")
+        conn.commit()
+        languages[data.username] = data.language
+        return {"language": data.language}
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@app.get("/available-users/{username}")
+def get_available_users(username: str, user: str = Depends(current_user)):
+    ensure_self(user, username)
+    conn = get_connection()
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
+    try:
+        cursor.execute("SELECT id FROM users WHERE username=%s", (username,))
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="User not found")
+        user_id = row["id"]
+
+        cursor.execute("""
+            SELECT
+                CASE
+                    WHEN from_user_id = %s THEN to_user_id
+                    ELSE from_user_id
+                END as friend_id
+            FROM friend_requests
+            WHERE from_user_id = %s OR to_user_id = %s
+        """, (user_id, user_id, user_id))
+
+        friend_ids = [r["friend_id"] for r in cursor.fetchall()]
+        friend_ids.append(user_id)  # Exclude self
+
+        format_str = ','.join(['%s'] * len(friend_ids))
+        cursor.execute(f"SELECT username FROM users WHERE id NOT IN ({format_str})", tuple(friend_ids))
+
+        return [dict(r) for r in cursor.fetchall()]
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@app.post("/friend-request")
+async def send_friend_request(req: FriendRequest, user: str = Depends(current_user)):
+    ensure_self(user, req.from_user)
+    conn = get_connection()
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
+    try:
+        cursor.execute("SELECT id FROM users WHERE username=%s", (req.from_user,))
+        sender = cursor.fetchone()
+        cursor.execute("SELECT id FROM users WHERE username=%s", (req.to_user,))
+        receiver = cursor.fetchone()
+
+        if not sender or not receiver:
+            raise HTTPException(status_code=404, detail="User(s) not found")
+
+        cursor.execute("""
+            INSERT INTO friend_requests (from_user_id, to_user_id)
+            VALUES (%s, %s)
+        """, (sender['id'], receiver['id']))
+        conn.commit()
+
+        if req.to_user in connections:
+            await connections[req.to_user].send_text(json.dumps({
+                "type": "friend_request",
+                "from": req.from_user
+            }))
+
+        return {"message": "Friend request sent"}
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@app.get("/friends/{username}")
+async def get_friends(username: str, user: str = Depends(current_user)):
+    ensure_self(user, username)
+    conn = get_connection()
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
+    try:
+        cursor.execute("SELECT id FROM users WHERE username=%s", (username,))
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="User not found")
+
+        user_id = row["id"]
+        cursor.execute("""
+            SELECT DISTINCT u.username
+            FROM friend_requests fr
+            JOIN users u ON (
+                (fr.from_user_id = u.id AND fr.to_user_id = %s)
+                OR (fr.to_user_id = u.id AND fr.from_user_id = %s)
+            )
+            WHERE fr.status = 'accepted' AND u.id != %s
+        """, (user_id, user_id, user_id))
+
+        return [f["username"] for f in cursor.fetchall()]
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@app.get("/friends-status/{username}")
+async def get_friends_status(username: str, user: str = Depends(current_user)):
+    """My friends, each with online = True/False (online means a WebSocket is open)."""
+    ensure_self(user, username)
+    conn = get_connection()
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
+    try:
+        cursor.execute("SELECT id FROM users WHERE username=%s", (username,))
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="User not found")
+
+        user_id = row["id"]
+        cursor.execute("""
+            SELECT DISTINCT u.username
+            FROM friend_requests fr
+            JOIN users u ON (
+                (fr.from_user_id = u.id AND fr.to_user_id = %s)
+                OR (fr.to_user_id = u.id AND fr.from_user_id = %s)
+            )
+            WHERE fr.status = 'accepted' AND u.id != %s
+        """, (user_id, user_id, user_id))
+
+        return [
+            {"username": f["username"], "online": f["username"] in connections}
+            for f in cursor.fetchall()
+        ]
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@app.post("/accept-request")
+async def accept_request(data: AcceptRequest, user: str = Depends(current_user)):
+    ensure_self(user, data.to_user)  # only the person who RECEIVED the request can accept it
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT id FROM users WHERE username=%s", (data.from_user,))
+        from_user = cursor.fetchone()
+        cursor.execute("SELECT id FROM users WHERE username=%s", (data.to_user,))
+        to_user = cursor.fetchone()
+
+        if not from_user or not to_user:
+            raise HTTPException(status_code=404, detail="User(s) not found")
+
+        cursor.execute("""
+            UPDATE friend_requests
+            SET status='accepted'
+            WHERE from_user_id=%s AND to_user_id=%s
+        """, (from_user[0], to_user[0]))
+        conn.commit()
+        return {"message": "Friend request accepted"}
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@app.get("/friend-requests/{username}")
+async def get_friend_requests(username: str, user: str = Depends(current_user)):
+    ensure_self(user, username)
+    conn = get_connection()
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
+    try:
+        cursor.execute("SELECT id FROM users WHERE username=%s", (username,))
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="User not found")
+
+        cursor.execute("""
+            SELECT u.username AS from_user
+            FROM friend_requests fr
+            JOIN users u ON fr.from_user_id = u.id
+            WHERE fr.to_user_id = %s AND fr.status = 'pending'
+        """, (row['id'],))
+        return [r["from_user"] for r in cursor.fetchall()]
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@app.post("/start-call")
+async def start_call(request: Request, user: str = Depends(current_user)):
+    body = await request.json()
+    from_user = body.get("from")
+    to_user = body.get("to")
+    ensure_self(user, from_user)
+
+    if to_user in connections:
+        await connections[to_user].send_text(json.dumps({
+            "type": "incoming_call",
+            "from": from_user
+        }))
+        return {"message": "Call request sent"}
+    else:
+        raise HTTPException(status_code=404, detail="User is not online")
+
+
+@app.post("/end-call")
+async def end_call(request: Request, user: str = Depends(current_user)):
+    body = await request.json()
+    from_user = body.get("from")
+    to_user = body.get("to")
+    ensure_self(user, from_user)
+
+    if to_user in connections:
+        await connections[to_user].send_text(json.dumps({
+            "type": "hangup",
+            "from": from_user
+        }))
+    print(f"📴 Call ended: {from_user} → {to_user}")
+    return {"message": "Call ended"}
