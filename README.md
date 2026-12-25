@@ -5,7 +5,7 @@ You speak Kannada, your friend speaks Hindi. Each of you reads (and can hear) th
 
 > Screenshots: put your own images in a `docs/` folder and the links below will show them.
 >
-> | Login | Friends | Call with live subtitles |
+> | Login |Home Page | Friends | Call with live subtitles |
 > |---|---|---|
 > | ![Login](https://github.com/Sumarmahadev/Langtalk/blob/e0575990e0cb527e83fef9df93699b3d0ab68dd8/backend/Images/Loginpage.png) |![HomePage](https://github.com/Sumarmahadev/Langtalk/blob/a546cfe3efb65392c2494dd6d29e7892203a8d92/backend/Images/Homelang.png)| ![Friends](https://github.com/Sumarmahadev/Langtalk/blob/e0575990e0cb527e83fef9df93699b3d0ab68dd8/backend/Images/FriendsList.png) | ![Call](https://github.com/Sumarmahadev/Langtalk/blob/a546cfe3efb65392c2494dd6d29e7892203a8d92/backend/Images/call.png) |
 
