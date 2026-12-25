@@ -1,4 +1,4 @@
-# 🌐 Langtalk
+v# 🌐 Langtalk
 
 **Video calls where everyone speaks their own language.**
 You speak Kannada, your friend speaks Hindi. Each of you reads (and can hear) the other in your own language, live, during the call.
@@ -7,7 +7,7 @@ You speak Kannada, your friend speaks Hindi. Each of you reads (and can hear) th
 >
 > | Login | Friends | Call with live subtitles |
 > |---|---|---|
-> | ![Login](docs/login.png) | ![Friends](docs/friends.png) | ![Call](docs/call.png) |
+> | ![Login](https://github.com/Sumarmahadev/Langtalk/blob/e0575990e0cb527e83fef9df93699b3d0ab68dd8/backend/Images/Loginpage.png) | ![Friends](https://github.com/Sumarmahadev/Langtalk/blob/e0575990e0cb527e83fef9df93699b3d0ab68dd8/backend/Images/FriendsList.png) | ![Call]() |
 
 ## Features
 
