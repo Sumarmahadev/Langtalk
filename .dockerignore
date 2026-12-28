@@ -1,0 +1,15 @@
+.git
+.gitignore
+**/node_modules
+**/dist
+**/__pycache__
+**/*.pyc
+**/venv
+**/.venv
+backend/.env
+backend/.jwt_secret
+lang/.env
+lang/.env.*
+.env
+docs
+*.md

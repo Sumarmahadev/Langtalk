@@ -1,0 +1,18 @@
+# SITE_ADDRESS comes from the root .env
+#   :80              plain http, for your laptop (default)
+#   langtalk.example.com   a real domain: Caddy gets a free HTTPS certificate
+{$SITE_ADDRESS::80} {
+	encode gzip
+
+	# /api/login  ->  backend /login   (also /api/ws/<name> for the WebSocket)
+	handle_path /api/* {
+		reverse_proxy backend:8000
+	}
+
+	# everything else: the React app (any page falls back to index.html)
+	handle {
+		root * /srv
+		try_files {path} /index.html
+		file_server
+	}
+}

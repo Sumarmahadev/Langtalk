@@ -3,7 +3,15 @@
 Choose the provider with TRANSLATOR in backend/.env:
 
   TRANSLATOR=google       (default) free `deep-translator` library (Google Translate).
-                          No key, no account. Needs internet.
+                          No key, no account. Needs internet. If Google says "too many
+                          requests", it rests for 2 minutes and the free MyMemory
+                          service is used meanwhile.
+  TRANSLATOR=azure        Microsoft Azure Translator (free F0 tier: 2 million characters a
+                          month). Needs a key in backend/.env:
+                            AZURE_TRANSLATOR_KEY=...
+                            AZURE_TRANSLATOR_REGION=...   (e.g. centralindia)
+                          If Azure fails or the monthly free quota is used up, it falls
+                          back to Google Translate and then MyMemory, so calls keep working.
   TRANSLATOR=nllb         Meta's open-source NLLB-200 AI model, runs on YOUR laptop.
                           pip install transformers sentencepiece torch
   TRANSLATOR=indictrans2  AI4Bharat IndicTrans2, open-source AI made for Indian languages.
@@ -14,6 +22,7 @@ text with ok=False, so a call is never interrupted by a translation problem.
 """
 import os
 import threading
+import time
 
 SUPPORTED_LANGUAGES = {"en", "hi", "kn", "ta", "te", "mr"}
 
@@ -38,10 +47,120 @@ _cache = {}
 
 
 # ---------- provider 1: Google Translate through deep-translator ----------
+GOOGLE_REST = 120  # seconds to leave Google alone after "too many requests"
+_google_lock = threading.Lock()
+_google_last_call = 0.0
+_google_blocked_until = 0.0
+
+# MyMemory (free, no key) uses region codes
+MYMEMORY_CODES = {
+    "en": "en-GB",
+    "hi": "hi-IN",
+    "kn": "kn-IN",
+    "ta": "ta-IN",
+    "te": "te-IN",
+    "mr": "mr-IN",
+}
+
+
 def _translate_google(text, src, dst):
+    global _google_last_call, _google_blocked_until
+    if time.time() < _google_blocked_until:
+        raise RuntimeError("Google is resting after 'too many requests'")
+
+    with _google_lock:  # keep to about 4 requests per second
+        wait = 0.25 - (time.time() - _google_last_call)
+        if wait > 0:
+            time.sleep(wait)
+        _google_last_call = time.time()
+
     from deep_translator import GoogleTranslator
 
-    return GoogleTranslator(source=src, target=dst).translate(text)
+    try:
+        return GoogleTranslator(source=src, target=dst).translate(text)
+    except Exception as err:
+        if type(err).__name__ == "TooManyRequests" or "too many requests" in str(err).lower():
+            _google_blocked_until = time.time() + GOOGLE_REST
+        raise
+
+
+def _translate_mymemory(text, src, dst):
+    from deep_translator import MyMemoryTranslator
+
+    result = MyMemoryTranslator(
+        source=MYMEMORY_CODES[src], target=MYMEMORY_CODES[dst]
+    ).translate(text)
+    if result and result.upper().startswith("MYMEMORY WARNING"):
+        raise RuntimeError("MyMemory daily free limit reached")
+    return result
+
+
+def _translate_google_with_backup(text, src, dst):
+    try:
+        return _translate_google(text, src, dst)
+    except Exception as first:
+        try:
+            return _translate_mymemory(text, src, dst)
+        except Exception as second:
+            raise RuntimeError(f"Google: {first} | MyMemory: {second}")
+
+
+# ---------- provider: Microsoft Azure Translator (free F0 tier) ----------
+AZURE_KEY = os.getenv("AZURE_TRANSLATOR_KEY", "").strip()
+AZURE_REGION = os.getenv("AZURE_TRANSLATOR_REGION", "").strip()
+AZURE_ENDPOINT = (
+    os.getenv("AZURE_TRANSLATOR_ENDPOINT", "https://api.cognitive.microsofttranslator.com")
+    .strip()
+    .rstrip("/")
+)
+AZURE_REST = 600  # seconds to leave Azure alone after a quota / key error
+_azure_blocked_until = 0.0
+
+
+def _translate_azure(text, src, dst):
+    global _azure_blocked_until
+    if not AZURE_KEY:
+        raise RuntimeError("AZURE_TRANSLATOR_KEY is not set in backend/.env")
+    if time.time() < _azure_blocked_until:
+        raise RuntimeError("Azure is resting after a quota or key error")
+
+    import requests
+
+    headers = {
+        "Ocp-Apim-Subscription-Key": AZURE_KEY,
+        "Content-Type": "application/json; charset=UTF-8",
+    }
+    if AZURE_REGION:  # needed for regional resources (the usual case)
+        headers["Ocp-Apim-Subscription-Region"] = AZURE_REGION
+
+    resp = requests.post(
+        f"{AZURE_ENDPOINT}/translate",
+        params={"api-version": "3.0", "from": src, "to": dst},
+        headers=headers,
+        json=[{"Text": text}],
+        timeout=8,
+    )
+    if resp.status_code in (401, 403, 429):
+        # 401 = wrong key/region, 403 = free quota used up, 429 = too fast
+        _azure_blocked_until = time.time() + AZURE_REST
+        hint = {
+            401: "key or region is wrong",
+            403: "free monthly quota is probably used up",
+            429: "too many requests",
+        }[resp.status_code]
+        raise RuntimeError(f"Azure {resp.status_code}: {hint}")
+    resp.raise_for_status()
+    return resp.json()[0]["translations"][0]["text"]
+
+
+def _translate_azure_with_backup(text, src, dst):
+    try:
+        return _translate_azure(text, src, dst)
+    except Exception as first:
+        try:
+            return _translate_google_with_backup(text, src, dst)
+        except Exception as second:
+            raise RuntimeError(f"Azure: {first} | {second}")
 
 
 # ---------- provider 2: NLLB-200 open-source AI model, run locally ----------
@@ -135,7 +254,8 @@ def _translate_indictrans2(text, src, dst):
 
 
 PROVIDERS = {
-    "google": _translate_google,
+    "google": _translate_google_with_backup,
+    "azure": _translate_azure_with_backup,
     "nllb": _translate_nllb,
     "indictrans2": _translate_indictrans2,
 }
@@ -182,6 +302,8 @@ def _preload():
         print(f"⚠️ Could not preload translation model: {err}")
 
 
+if PROVIDER == "azure" and not AZURE_KEY:
+    print("⚠️ TRANSLATOR=azure but AZURE_TRANSLATOR_KEY is empty - using Google/MyMemory instead")
+
 if PROVIDER in ("nllb", "indictrans2"):
     threading.Thread(target=_preload, daemon=True).start()
-    

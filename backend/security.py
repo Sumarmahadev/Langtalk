@@ -1,5 +1,4 @@
 """Passwords and login tokens for Langtalk.
-
 - Passwords are stored as bcrypt hashes (never as plain text).
 - After login the server gives the browser a signed token (JWT). The browser
   sends it on every request, so the server knows who is really calling.

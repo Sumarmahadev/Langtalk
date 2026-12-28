@@ -64,14 +64,21 @@ function FriendList({ currentUser }) {
 
   return (
     <div className="lt-page">
-      <h1>Friends</h1>
-      <p className="sub">
-        {friends === null
-          ? "Loading…"
-          : friends.length === 0
-          ? "Add a friend to start a call."
-          : `${onlineCount} online · tap Call to start a video call.`}
-      </p>
+      <div className="lt-page-head">
+        <div>
+          <h1>Friends</h1>
+          <p className="sub">
+            {friends === null
+              ? "Loading…"
+              : friends.length === 0
+              ? "Add a friend to start a call."
+              : `${onlineCount} online · tap Call to start a video call.`}
+          </p>
+        </div>
+        <Link className="lt-btn ghost sm" to="/history">
+          🕘 Recent calls
+        </Link>
+      </div>
 
       {error && <p className="lt-error">{error}</p>}
 

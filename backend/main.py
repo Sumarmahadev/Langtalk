@@ -3,6 +3,7 @@ import json
 import os
 import re
 import time
+from contextlib import asynccontextmanager
 from typing import Optional
 
 from dotenv import load_dotenv
@@ -24,7 +25,35 @@ from security import (  # noqa: E402
 )
 from translator import SUPPORTED_LANGUAGES, translate_text  # noqa: E402
 
-app = FastAPI()
+
+@asynccontextmanager
+async def lifespan(_app):
+    # calls that were still open when the server stopped can never finish: close them
+    await log_call(db_close_stale_calls)
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+
+
+
+
+@app.get("/health")
+def health():
+    """For Docker, load balancers and uptime monitors. 503 if the database is down."""
+    try:
+        conn = get_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT 1")
+            cursor.close()
+        finally:
+            conn.close()
+    except Exception:
+        raise HTTPException(status_code=503, detail="database not reachable")
+    return {"status": "ok"}
 
 ALLOWED_ORIGINS = [
     o.strip()
@@ -45,7 +74,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-
+'''
 def get_connection():
     return psycopg2.connect(
         host=os.getenv("DB_HOST", "localhost"),
@@ -54,6 +83,24 @@ def get_connection():
         dbname=os.getenv("DB_NAME", "langtalk"),
         port=int(os.getenv("DB_PORT", "5432")),
     )
+'''
+    def get_connection():
+    # Hosted databases (Neon, Render...) give one address: set DATABASE_URL to use it.
+    url = os.getenv("DATABASE_URL", "").strip()
+    if url:
+        return psycopg2.connect(url, connect_timeout=10)
+    options = dict(
+        host=os.getenv("DB_HOST", "localhost"),
+        user=os.getenv("DB_USER", "postgres"),
+        password=os.getenv("DB_PASS"),
+        dbname=os.getenv("DB_NAME", "langtalk"),
+        port=int(os.getenv("DB_PORT", "5432")),
+        connect_timeout=10,
+    )
+    sslmode = os.getenv("DB_SSLMODE", "").strip()  # "require" for most hosted databases
+    if sslmode:
+        options["sslmode"] = sslmode
+    return psycopg2.connect(**options)
 
 
 class RegisterRequest(BaseModel):
@@ -121,6 +168,132 @@ def record_failed_login(username: str):
 
 # letters of any language are fine (Kannada, Hindi...); characters that break URLs are not
 USERNAME_RE = re.compile(r"^[^\s/\\?#%\x00-\x1f]{1,30}$")
+
+# ---------- call history ----------
+# A call row is created when someone rings, and finished when it ends.
+# Statuses: ringing -> ongoing -> completed   |   missed (nobody answered)   |   declined
+# If the "calls" table is missing the app still works; history is simply not saved.
+active_calls = {}  # frozenset({a, b}) -> {"id": row id or None, "caller": name, "answered": bool}
+
+
+def db_call_start(caller: str, callee: str):
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            INSERT INTO calls (caller_id, callee_id)
+            SELECT c.id, e.id FROM users c, users e
+            WHERE c.username = %s AND e.username = %s
+            RETURNING id
+            """,
+            (caller, callee),
+        )
+        row = cursor.fetchone()
+        conn.commit()
+        return row[0] if row else None
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def db_call_answered(call_id: int):
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "UPDATE calls SET status='ongoing', answered_at=NOW() WHERE id=%s AND status='ringing'",
+            (call_id,),
+        )
+        conn.commit()
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def db_call_finish(call_id: int, declined: bool):
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            UPDATE calls SET
+                status = CASE WHEN status = 'ongoing' THEN 'completed'
+                              WHEN %s THEN 'declined'
+                              ELSE 'missed' END,
+                duration_seconds = CASE WHEN status = 'ongoing'
+                              THEN GREATEST(0, EXTRACT(EPOCH FROM (NOW() - answered_at))::int)
+                              ELSE NULL END,
+                ended_at = NOW()
+            WHERE id = %s AND status IN ('ringing', 'ongoing')
+            """,
+            (declined, call_id),
+        )
+        conn.commit()
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def db_close_stale_calls():
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            UPDATE calls SET
+                status = CASE WHEN status = 'ongoing' THEN 'completed' ELSE 'missed' END,
+                duration_seconds = CASE WHEN status = 'ongoing'
+                              THEN GREATEST(0, EXTRACT(EPOCH FROM (NOW() - answered_at))::int)
+                              ELSE NULL END,
+                ended_at = NOW()
+            WHERE status IN ('ringing', 'ongoing')
+            """
+        )
+        conn.commit()
+    finally:
+        cursor.close()
+        conn.close()
+
+
+async def log_call(fn, *args):
+    """Run a call-history database step without ever breaking the call itself."""
+    try:
+        return await asyncio.to_thread(fn, *args)
+    except Exception as err:
+        print(f"⚠️ Call history not saved ({fn.__name__}): {err}")
+        return None
+
+
+async def start_call_record(caller: str, callee: str):
+    key = frozenset((caller, callee))
+    old = active_calls.pop(key, None)  # a new ring replaces an unfinished older one
+    if old and old["id"]:
+        await log_call(db_call_finish, old["id"], False)
+    call_id = await log_call(db_call_start, caller, callee)
+    active_calls[key] = {"id": call_id, "caller": caller, "answered": False}
+
+
+async def finish_call_record(a: str, b: str, declined: bool = False):
+    call = active_calls.pop(frozenset((a, b)), None)
+    if call and call["id"]:
+        await log_call(db_call_finish, call["id"], declined)
+
+
+async def track_call_event(sender: str, receiver: str, kind):
+    """Watch the call messages that pass through the server."""
+    call = active_calls.get(frozenset((sender, receiver)))
+    if not call:
+        return
+    if kind == "answer" and sender != call["caller"] and not call["answered"]:
+        call["answered"] = True
+        if call["id"]:
+            await log_call(db_call_answered, call["id"])
+    elif kind == "reject":
+        await finish_call_record(sender, receiver, declined=True)
+    elif kind == "hangup":
+        await finish_call_record(sender, receiver)
+
 
 # ✅ WebSocket Connections
 connections = {}
@@ -246,6 +419,8 @@ async def websocket_endpoint(websocket: WebSocket, username: str):
                 task.add_done_callback(background_tasks.discard)
                 continue
 
+            await track_call_event(username, to_user, message.get("type"))
+
             try:
                 await target.send_text(json.dumps(message))
             except Exception:
@@ -260,6 +435,10 @@ async def websocket_endpoint(websocket: WebSocket, username: str):
         # Only remove OUR socket, so a stale socket closing does not delete a newer one
         if connections.get(username) is websocket:
             del connections[username]
+            # a call this person was in is over now
+            for key in [k for k in active_calls if username in k]:
+                other = next(iter(key - {username}), username)
+                await finish_call_record(username, other)
 
 
 @app.post("/register")
@@ -412,6 +591,23 @@ async def send_friend_request(req: FriendRequest, user: str = Depends(current_us
 
         if not sender or not receiver:
             raise HTTPException(status_code=404, detail="User(s) not found")
+        if sender["id"] == receiver["id"]:
+            raise HTTPException(status_code=400, detail="You can't add yourself")
+
+        cursor.execute("""
+            SELECT from_user_id, status FROM friend_requests
+            WHERE (from_user_id = %s AND to_user_id = %s)
+               OR (from_user_id = %s AND to_user_id = %s)
+        """, (sender["id"], receiver["id"], receiver["id"], sender["id"]))
+        existing = cursor.fetchone()
+        if existing:
+            if existing["status"] == "accepted":
+                detail = f"You and {req.to_user} are already friends"
+            elif existing["from_user_id"] == sender["id"]:
+                detail = f"You already sent a request to {req.to_user}"
+            else:
+                detail = f"{req.to_user} already sent you a request. Accept it in Notifications"
+            raise HTTPException(status_code=409, detail=detail)
 
         cursor.execute("""
             INSERT INTO friend_requests (from_user_id, to_user_id)
@@ -540,6 +736,46 @@ async def get_friend_requests(username: str, user: str = Depends(current_user)):
         conn.close()
 
 
+@app.get("/call-history/{username}")
+def get_call_history(username: str, user: str = Depends(current_user)):
+    """My last 50 calls, newest first."""
+    ensure_self(user, username)
+    conn = get_connection()
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
+    try:
+        try:
+            cursor.execute("""
+                SELECT c.id, c.status, c.started_at, c.duration_seconds,
+                       cu.username AS caller, eu.username AS callee
+                FROM calls c
+                JOIN users cu ON cu.id = c.caller_id
+                JOIN users eu ON eu.id = c.callee_id
+                WHERE cu.username = %s OR eu.username = %s
+                ORDER BY c.started_at DESC
+                LIMIT 50
+            """, (username, username))
+        except psycopg2.errors.UndefinedTable:
+            raise HTTPException(
+                status_code=503,
+                detail="The calls table is missing. Run the CREATE TABLE calls block from backend/schema.sql.",
+            )
+        result = []
+        for r in cursor.fetchall():
+            outgoing = r["caller"] == username
+            result.append({
+                "id": r["id"],
+                "peer": r["callee"] if outgoing else r["caller"],
+                "direction": "outgoing" if outgoing else "incoming",
+                "status": r["status"],
+                "started_at": r["started_at"].isoformat(),
+                "duration_seconds": r["duration_seconds"],
+            })
+        return result
+    finally:
+        cursor.close()
+        conn.close()
+
+
 @app.post("/start-call")
 async def start_call(request: Request, user: str = Depends(current_user)):
     body = await request.json()
@@ -552,6 +788,7 @@ async def start_call(request: Request, user: str = Depends(current_user)):
             "type": "incoming_call",
             "from": from_user
         }))
+        await start_call_record(from_user, to_user)
         return {"message": "Call request sent"}
     else:
         raise HTTPException(status_code=404, detail="User is not online")
@@ -569,5 +806,6 @@ async def end_call(request: Request, user: str = Depends(current_user)):
             "type": "hangup",
             "from": from_user
         }))
+    await finish_call_record(from_user, to_user)
     print(f"📴 Call ended: {from_user} → {to_user}")
     return {"message": "Call ended"}

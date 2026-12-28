@@ -332,3 +332,10 @@ button.lt-link {
 .lt-row .who .name { flex: none; }
 .lt-status { font-size: 13px; color: var(--muted); }
 .lt-status.on { color: #0b6b3a; font-weight: 600; }
+
+/* ---- Friends page header + Recent calls ---- */
+.lt-page-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.lt-page-head .lt-btn { margin-top: 6px; }
+.lt-meta { font-size: 14px; color: var(--muted); }
+.lt-meta.bad { color: var(--danger); font-weight: 600; }
+.lt-when { font-size: 12px; color: #8696a0; margin-top: 1px; }

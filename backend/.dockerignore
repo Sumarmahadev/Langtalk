@@ -1,0 +1,6 @@
+.env
+.jwt_secret
+venv
+.venv
+__pycache__
+*.pyc

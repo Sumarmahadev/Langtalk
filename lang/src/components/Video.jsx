@@ -108,6 +108,9 @@ async function getLocalMedia() {
   }
 }
 
+// The caller stops ringing by itself after this long with no answer.
+const RING_SECONDS = 40;
+
 function formatTime(total) {
   const m = String(Math.floor(total / 60)).padStart(2, "0");
   const s = String(total % 60).padStart(2, "0");
@@ -128,6 +131,7 @@ function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
   const remoteVideoRef = useRef(null);
   const sessionRef = useRef(null);
   const speechId = useRef(0);
+  const noAnswerRef = useRef(false); // true when WE hung up because nobody answered
 
   const [status, setStatus] = useState("starting");
   const [info, setInfo] = useState("");
@@ -190,7 +194,10 @@ function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
           alert(`${peer} declined your call.`);
           navigateRef.current("/", { replace: true });
         } else {
-          navigateRef.current("/call-ended", { replace: true, state: { reason, peer } });
+          navigateRef.current("/call-ended", {
+            replace: true,
+            state: { reason: noAnswerRef.current ? "no_answer" : reason, peer },
+          });
         }
       },
     });
@@ -205,6 +212,18 @@ function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
       if (sessionRef.current === session) sessionRef.current = null;
     };
   }, [socketReady, peer, role, currentUser, send, subscribe]);
+
+  // No answer: while I am calling and the other person has not picked up,
+  // give up after RING_SECONDS. hangup() also tells the server, so the call
+  // shows as "No answer" in the history, and it closes their ringing popup.
+  useEffect(() => {
+    if (role !== "caller" || status !== "waiting") return undefined;
+    const id = setTimeout(() => {
+      noAnswerRef.current = true;
+      sessionRef.current?.hangup();
+    }, RING_SECONDS * 1000);
+    return () => clearTimeout(id);
+  }, [role, status]);
 
   // call timer: starts when the call is connected
   useEffect(() => {

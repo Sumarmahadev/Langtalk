@@ -9,6 +9,7 @@ import Register from "./components/Register";
 import AddFriend from "./components/Addfriend";
 import Notifications from "./components/Notifications";
 import FriendList from "./components/FriendList";
+import History from "./components/History";
 import CallEnded from "./components/CallEnded";
 import IncomingCall from "./components/IncomingCall";
 import { SocketProvider } from "./context/SocketContext";
@@ -121,6 +122,7 @@ function App() {
           <Route path="add-friend" element={<AddFriend currentUser={user} />} />
           <Route path="notifications" element={<Notifications currentUser={user} />} />
           <Route path="friends" element={<FriendList currentUser={user} />} />
+          <Route path="history" element={<History currentUser={user} />} />
         </Route>
       </Routes>
     </SocketProvider>
