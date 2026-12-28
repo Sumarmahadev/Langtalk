@@ -41,12 +41,3 @@ CREATE TABLE IF NOT EXISTS calls (
 CREATE INDEX IF NOT EXISTS idx_calls_caller ON calls (caller_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_calls_callee ON calls (callee_id, started_at DESC);
 
-
--- ===================== UPGRADE (existing databases only) =====================
--- Copy and run these in SQL Shell / pgAdmin if your tables came from an older version:
---
---   ALTER TABLE users ADD COLUMN IF NOT EXISTS language VARCHAR(10) NOT NULL DEFAULT 'en';
---   ALTER TABLE users ALTER COLUMN password TYPE VARCHAR(255);
---
--- Call history needs the "calls" table: if your database is older than this file,
--- run just the CREATE TABLE calls ... and the two CREATE INDEX lines above.
