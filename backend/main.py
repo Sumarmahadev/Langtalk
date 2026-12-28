@@ -84,11 +84,19 @@ def get_connection():
         port=int(os.getenv("DB_PORT", "5432")),
     )
 '''
-    def get_connection():
-    # Hosted databases (Neon, Render...) give one address: set DATABASE_URL to use it.
+
+# Database connection
+def get_connection():
+    # Hosted databases (Neon, Render) use DATABASE_URL
     url = os.getenv("DATABASE_URL", "").strip()
+
     if url:
-        return psycopg2.connect(url, connect_timeout=10)
+        return psycopg2.connect(
+            url,
+            connect_timeout=10
+        )
+
+    # Local database configuration
     options = dict(
         host=os.getenv("DB_HOST", "localhost"),
         user=os.getenv("DB_USER", "postgres"),
@@ -97,10 +105,14 @@ def get_connection():
         port=int(os.getenv("DB_PORT", "5432")),
         connect_timeout=10,
     )
-    sslmode = os.getenv("DB_SSLMODE", "").strip()  # "require" for most hosted databases
+
+    sslmode = os.getenv("DB_SSLMODE", "").strip()
+
     if sslmode:
         options["sslmode"] = sslmode
+
     return psycopg2.connect(**options)
+
 
 
 class RegisterRequest(BaseModel):
