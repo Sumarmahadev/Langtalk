@@ -821,3 +821,38 @@ async def end_call(request: Request, user: str = Depends(current_user)):
     await finish_call_record(from_user, to_user)
     print(f"📴 Call ended: {from_user} → {to_user}")
     return {"message": "Call ended"}
+
+
+
+# ---- AI voice (used when the listener's device has no voice) ----
+TTS_LIMIT = 20       # voice requests per person...
+TTS_WINDOW = 60      # ...per this many seconds
+tts_calls = {}       # username -> [timestamps]
+
+
+class TtsRequest(BaseModel):
+    text: str
+
+
+@app.post("/tts")
+def text_to_speech(data: TtsRequest, user: str = Depends(current_user)):
+    from fastapi.responses import Response
+    from tts import synthesize_speech
+
+    text = data.text.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Nothing to say")
+
+    now = time.time()
+    recent = [t for t in tts_calls.get(user, []) if now - t < TTS_WINDOW]
+    if len(recent) >= TTS_LIMIT:
+        raise HTTPException(status_code=429, detail="Too many voice requests. Wait a moment.")
+    recent.append(now)
+    tts_calls[user] = recent
+
+    try:
+        wav = synthesize_speech(text)
+    except Exception as err:
+        print(f"⚠️ AI voice failed: {err}")
+        raise HTTPException(status_code=503, detail="AI voice is not available right now")
+    return Response(content=wav, media_type="audio/wav")

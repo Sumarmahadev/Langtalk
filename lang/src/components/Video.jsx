@@ -4,6 +4,7 @@ import { useSocket } from "../context/SocketContext";
 import { CallSession } from "../webrtc/CallSession";
 import { buildIceServers } from "../config";
 import { LANGUAGES, getLanguage } from "../languages";
+import { playAiVoice, stopAiVoice } from "../aiVoice";
 
 // URL: /video?peer=<friend>&role=caller   (you pressed "Start Call")
 //      /video?peer=<friend>&role=callee   (you accepted an incoming call)
@@ -262,7 +263,16 @@ function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
       .getVoices()
       .find((v) => v.lang.replace("_", "-").toLowerCase().startsWith(base));
     if (!voice) {
-      setVoiceMsg(`No ${lang.name} voice is installed on this device, so subtitles only.`);
+      // no voice on this device: get the audio from the server (Gemini AI voice)
+      queuedRef.current += 1;
+      setSpeaking(true);
+      playAiVoice(text).then((ok) => {
+        queuedRef.current = Math.max(0, queuedRef.current - 1);
+        setSpeaking(queuedRef.current > 0);
+        setVoiceMsg(
+          ok ? "" : `No ${lang.name} voice on this device and the AI voice is busy, so subtitles only.`
+        );
+      });
       return;
     }
     setVoiceMsg("");
@@ -285,6 +295,7 @@ function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
     () => () => {
       try {
         window.speechSynthesis?.cancel();
+        stopAiVoice();
       } catch {
         /* ignore */
       }
@@ -427,6 +438,7 @@ function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
       window.speechSynthesis?.getVoices(); // makes the browser load its voices
     } else {
       window.speechSynthesis?.cancel();
+      stopAiVoice();
       queuedRef.current = 0;
       setSpeaking(false);
     }
