@@ -233,6 +233,22 @@ function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
     const id = setInterval(() => setSeconds((s) => s + 1), 1000);
     return () => clearInterval(id);
   }, [status]);
+  // call timer: starts when the call is connected
+  useEffect(() => {
+    if (status !== "connected") return undefined;
+    setSeconds(0);
+    const id = setInterval(() => setSeconds((s) => s + 1), 1000);
+    return () => clearInterval(id);
+  }, [status]);
+
+  // when spoken translation is ON, mute the other person's real voice
+  useEffect(() => {
+    if (remoteVideoRef.current) {
+      remoteVideoRef.current.muted = voiceOn;
+    }
+  }, [voiceOn, status]);
+
+  // ---------- subtitles ----------
 
   // ---------- subtitles ----------
   const addLine = useCallback((line) => {
