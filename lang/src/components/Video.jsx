@@ -591,7 +591,7 @@ function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
         >
           <Icon d={micOn ? ICONS.mic : ICONS.micOff} />
         </button>
-        <button
+              <button
           className={`vc-btn ${translateOn ? "" : "off"}`}
           onClick={() => setTranslateOn((on) => !on)}
           title={translateOn ? "Turn subtitles off" : "Turn subtitles on"}
@@ -599,11 +599,20 @@ function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
           <span style={{ fontWeight: 700, fontSize: 16 }}>CC</span>
         </button>
         <button
-          className={`vc-btn ${voiceOn ? "" : "off"}`}
+          className="vc-btn"
           onClick={toggleVoice}
-          title={voiceOn ? "Turn spoken translation off" : "Turn spoken translation on"}
+          title={voiceOn ? "Spoken translation is ON (click to turn off)" : "Spoken translation is OFF (click to turn on)"}
+          style={{
+            background: voiceOn ? "#16a34a" : "#dc2626",
+            color: "#fff",
+            flexDirection: "column",
+            gap: 0,
+          }}
         >
-          <span style={{ fontSize: 22 }}>🔊</span>
+          <span style={{ fontSize: 20, lineHeight: 1 }}>{voiceOn ? "🔊" : "🔇"}</span>
+          <span style={{ fontSize: 10, fontWeight: 700, lineHeight: 1 }}>
+            {voiceOn ? "ON" : "OFF"}
+          </span>
         </button>
         <button
           className={`vc-btn ${typeOpen ? "" : "off"}`}
