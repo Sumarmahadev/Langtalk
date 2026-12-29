@@ -3,6 +3,7 @@ uvicorn[standard]==0.34.3
 psycopg2-binary
 python-dotenv
 deep-translator
+requests
 bcrypt
 PyJWT
 

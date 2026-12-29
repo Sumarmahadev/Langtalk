@@ -27,6 +27,14 @@ for _name in os.getenv(
 
 TTS_VOICE = os.getenv("GEMINI_TTS_VOICE", "Kore").strip() or "Kore"
 
+# A short, safe list of prebuilt Gemini voices the person can pick from.
+# (Full list: ai.google.dev speech generation docs.) Kore/Puck cover
+# "female"/"male" without letting the browser send an arbitrary string.
+VOICE_CHOICES = {
+    "female": "Kore",
+    "male": "Puck",
+}
+
 RATE_REST = 60       # seconds to skip a model after "too many requests"
 GONE_REST = 3600     # seconds to skip a model that does not exist (retired)
 KEY_REST = 600       # seconds to stop trying after the key was refused
@@ -74,8 +82,9 @@ def _error_text(resp):
         return (resp.text or "")[:150]
 
 
-def synthesize_speech(text):
-    """Returns WAV bytes for `text`. Raises RuntimeError with a readable reason."""
+def synthesize_speech(text, voice=None):
+    """Returns WAV bytes for `text`. `voice` is "male" or "female" (or None
+    for the default). Raises RuntimeError with a readable reason."""
     global _key_blocked_until
     text = (text or "").strip()[:300]
     if not text:
@@ -85,7 +94,8 @@ def synthesize_speech(text):
     if time.time() < _key_blocked_until:
         raise RuntimeError("Gemini key was refused recently")
 
-    cache_key = (TTS_VOICE, text)
+    voice_name = VOICE_CHOICES.get((voice or "").strip().lower(), TTS_VOICE)
+    cache_key = (voice_name, text)
     with _cache_lock:
         if cache_key in _cache:
             _cache.move_to_end(cache_key)
@@ -97,7 +107,7 @@ def synthesize_speech(text):
         "contents": [{"parts": [{"text": text}]}],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
-            "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": TTS_VOICE}}},
+            "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice_name}}},
         },
     }
     headers = {"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"}

@@ -6,12 +6,12 @@ let chain = Promise.resolve();
 let generation = 0;
 let current = null;
 
-async function playOne(text, gen) {
+async function playOne(text, gen, voice) {
   if (gen !== generation) return;
   const res = await fetch(`${API_URL}/tts`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({ text, voice }),
   });
   if (!res.ok) throw new Error(`voice server answered ${res.status}`);
   const blob = await res.blob();
@@ -33,9 +33,10 @@ async function playOne(text, gen) {
 }
 
 // Resolves to true when the line was spoken, false when it could not be.
-export function playAiVoice(text) {
+// voice: "male" or "female" (optional; the server picks a default voice otherwise).
+export function playAiVoice(text, voice) {
   const gen = generation;
-  const job = chain.then(() => playOne(text, gen)).then(
+  const job = chain.then(() => playOne(text, gen, voice)).then(
     () => true,
     (err) => {
       console.warn("AI voice:", err.message || err);

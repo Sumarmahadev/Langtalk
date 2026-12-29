@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useSocket } from "../context/SocketContext";
 import { CallSession } from "../webrtc/CallSession";
-import { buildIceServers } from "../config";
+import { buildIceServers, API_URL } from "../config";
 import { LANGUAGES, getLanguage } from "../languages";
 import { playAiVoice, stopAiVoice } from "../aiVoice";
 
@@ -37,7 +37,9 @@ const CSS = `
 .vc-root{position:fixed;inset:0;z-index:1000;background:#0b141a;color:#fff;overflow:hidden;font-family:system-ui,-apple-system,Segoe UI,Roboto,"Noto Sans","Noto Sans Kannada","Noto Sans Devanagari","Nirmala UI",sans-serif}
 .vc-remote{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000;transition:opacity .4s}
 .vc-top{position:absolute;top:0;left:0;right:0;padding:22px 16px 40px;text-align:center;background:linear-gradient(rgba(0,0,0,.55),rgba(0,0,0,0));z-index:3}
-.vc-name{font-size:20px;font-weight:600}
+.vc-name{font-size:20px;font-weight:600;display:flex;align-items:center;justify-content:center;gap:8px}
+.vc-speaking{display:inline-flex;align-items:center;justify-content:center;font-size:13px;animation:vc-talk 1s infinite}
+@keyframes vc-talk{0%,100%{transform:scale(1)}50%{transform:scale(1.25)}}
 .vc-sub{font-size:14px;opacity:.85;margin-top:4px}
 .vc-hint{font-size:12px;opacity:.75;margin-top:2px;padding:0 20px}
 .vc-hint.err{color:#ffb4bc;opacity:1}
@@ -51,11 +53,17 @@ const CSS = `
 @keyframes vc-pulse{0%{transform:scale(1);opacity:.9}100%{transform:scale(1.7);opacity:0}}
 .vc-local{position:absolute;right:16px;bottom:130px;width:112px;height:160px;border-radius:14px;object-fit:cover;background:#111;border:2px solid rgba(255,255,255,.35);box-shadow:0 4px 16px rgba(0,0,0,.5);z-index:4;transform:scaleX(-1)}
 .vc-subs{position:absolute;left:16px;right:144px;bottom:112px;z-index:4;display:flex;flex-direction:column;gap:6px;align-items:flex-start;pointer-events:none}
-.vc-line{background:rgba(0,0,0,.66);border-radius:12px;padding:8px 12px;font-size:18px;line-height:1.3;max-width:100%;word-break:break-word}
+.vc-line{background:rgba(0,0,0,.66);border-radius:12px;padding:8px 12px;font-size:18px;line-height:1.3;max-width:100%;word-break:break-word;pointer-events:auto}
 .vc-line small{display:block;font-size:12px;opacity:.7;margin-top:2px}
 .vc-line.me{background:rgba(0,92,75,.75);font-size:14px}
 .vc-line.interim{opacity:.7;font-style:italic}
-.vc-bar{position:absolute;left:50%;bottom:28px;transform:translateX(-50%);display:flex;gap:16px;padding:12px 20px;border-radius:40px;background:rgba(32,44,51,.88);backdrop-filter:blur(8px);z-index:5}
+.vc-word{cursor:pointer;border-bottom:1px dotted rgba(255,255,255,.55)}
+.vc-word:hover{color:#8ff0c0}
+.vc-popup{position:absolute;left:50%;bottom:190px;transform:translateX(-50%);z-index:7;background:rgba(20,30,35,.96);border:1px solid rgba(255,255,255,.18);border-radius:14px;padding:10px 16px;max-width:86vw;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,.5)}
+.vc-popup b{font-size:16px}
+.vc-popup .pron{opacity:.75;font-size:13px;margin-top:2px}
+.vc-popup .mean{margin-top:4px;font-size:15px}
+.vc-bar{position:absolute;left:50%;bottom:28px;transform:translateX(-50%);display:flex;gap:14px;padding:12px 18px;border-radius:40px;background:rgba(32,44,51,.88);backdrop-filter:blur(8px);z-index:5;flex-wrap:wrap;justify-content:center;max-width:94vw}
 .vc-btn{width:56px;height:56px;border-radius:50%;border:none;cursor:pointer;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.16);color:#fff;transition:transform .12s,background .12s}
 .vc-btn:hover{transform:scale(1.08)}
 .vc-btn.off{background:#fff;color:#111}
@@ -78,6 +86,7 @@ const CSS = `
 .vc-type{left:12px;right:116px;bottom:92px}
 .vc-subs.up{bottom:150px}
 .vc-line{font-size:16px}
+.vc-popup{bottom:170px}
 }
 @media (max-width:340px){
 .vc-bar{gap:6px;padding:8px 10px}
@@ -118,6 +127,11 @@ function formatTime(total) {
   return `${m}:${s}`;
 }
 
+// split a line into words (kept) and spaces (kept, but not clickable)
+function splitWords(text) {
+  return String(text || "").split(/(\s+)/);
+}
+
 function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
   const [params] = useSearchParams();
   const peer = params.get("peer");
@@ -133,6 +147,7 @@ function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
   const sessionRef = useRef(null);
   const speechId = useRef(0);
   const noAnswerRef = useRef(false); // true when WE hung up because nobody answered
+  const transcriptRef = useRef([]); // "Name: what was said", used for the AI call summary
 
   const [status, setStatus] = useState("starting");
   const [info, setInfo] = useState("");
@@ -151,16 +166,36 @@ function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
   const [voiceOn, setVoiceOn] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const [voiceMsg, setVoiceMsg] = useState("");
+  const [voiceGender, setVoiceGender] = useState(() => {
+    try {
+      return localStorage.getItem("langtalk_voice_gender") || "female";
+    } catch {
+      return "female";
+    }
+  });
+
+  // tap-a-word meaning (learn mode)
+  const [wordInfo, setWordInfo] = useState(null); // {word, loading} | {word, meaning, pronunciation} | {word, error}
 
   // typing box: send subtitles by typing (no microphone needed)
   const [noCamera, setNoCamera] = useState(false); // camera busy: audio only
   const [typeOpen, setTypeOpen] = useState(false);
   const [typed, setTyped] = useState("");
   const voiceOnRef = useRef(false);
+  const voiceGenderRef = useRef(voiceGender);
   const languageRef = useRef(language);
   const queuedRef = useRef(0);
   voiceOnRef.current = voiceOn;
+  voiceGenderRef.current = voiceGender;
   languageRef.current = language;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("langtalk_voice_gender", voiceGender);
+    } catch {
+      /* ignore */
+    }
+  }, [voiceGender]);
 
   // Wait until the shared WebSocket is open the first time, then start.
   const [socketReady, setSocketReady] = useState(false);
@@ -197,7 +232,11 @@ function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
         } else {
           navigateRef.current("/call-ended", {
             replace: true,
-            state: { reason: noAnswerRef.current ? "no_answer" : reason, peer },
+            state: {
+              reason: noAnswerRef.current ? "no_answer" : reason,
+              peer,
+              transcript: transcriptRef.current,
+            },
           });
         }
       },
@@ -233,28 +272,19 @@ function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
     const id = setInterval(() => setSeconds((s) => s + 1), 1000);
     return () => clearInterval(id);
   }, [status]);
-  // call timer: starts when the call is connected
-  useEffect(() => {
-    if (status !== "connected") return undefined;
-    setSeconds(0);
-    const id = setInterval(() => setSeconds((s) => s + 1), 1000);
-    return () => clearInterval(id);
-  }, [status]);
-
-  // when spoken translation is ON, mute the other person's real voice
-  useEffect(() => {
-    if (remoteVideoRef.current) {
-      remoteVideoRef.current.muted = voiceOn;
-    }
-  }, [voiceOn, status]);
 
   // ---------- subtitles ----------
-
-  // ---------- subtitles ----------
-  const addLine = useCallback((line) => {
-    const now = Date.now();
-    setCaptions((prev) => [...prev.slice(-3), { ...line, key: `${now}-${Math.random()}`, ts: now }]);
-  }, []);
+  const addLine = useCallback(
+    (line) => {
+      const now = Date.now();
+      setCaptions((prev) => [...prev.slice(-3), { ...line, key: `${now}-${Math.random()}`, ts: now }]);
+      if (line.original) {
+        const speaker = line.who === "me" ? currentUser || "Me" : peer;
+        transcriptRef.current = [...transcriptRef.current.slice(-59), `${speaker}: ${line.original}`];
+      }
+    },
+    [currentUser, peer]
+  );
 
   // remove subtitle lines after ~9 seconds
   useEffect(() => {
@@ -282,7 +312,7 @@ function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
       // no voice on this device: get the audio from the server (Gemini AI voice)
       queuedRef.current += 1;
       setSpeaking(true);
-      playAiVoice(text).then((ok) => {
+      playAiVoice(text, voiceGenderRef.current).then((ok) => {
         queuedRef.current = Math.max(0, queuedRef.current - 1);
         setSpeaking(queuedRef.current > 0);
         setVoiceMsg(
@@ -429,6 +459,35 @@ function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
     };
   }, [shouldListen, language, peer, send, addLine]);
 
+  // ---------- tap-a-word meaning (learn mode) ----------
+  const lookupWord = useCallback(
+    async (rawWord) => {
+      const word = rawWord.replace(/^[.,!?;:"'“”‘’()]+|[.,!?;:"'“”‘’()]+$/g, "").trim();
+      if (!word) return;
+      setWordInfo({ word, loading: true });
+      try {
+        const res = await fetch(`${API_URL}/word-meaning`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ word, lang: languageRef.current }),
+        });
+        if (!res.ok) throw new Error(String(res.status));
+        const data = await res.json();
+        setWordInfo({ word, meaning: data.meaning, pronunciation: data.pronunciation });
+      } catch {
+        setWordInfo({ word, error: true });
+      }
+    },
+    []
+  );
+
+  // hide the word popup by itself after a few seconds
+  useEffect(() => {
+    if (!wordInfo || wordInfo.loading) return undefined;
+    const id = setTimeout(() => setWordInfo(null), 6000);
+    return () => clearTimeout(id);
+  }, [wordInfo]);
+
   if (!peer) {
     return (
       <div style={{ textAlign: "center", marginTop: 60 }}>
@@ -488,7 +547,7 @@ function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
   let hint = "";
   if (isConnected && translateOn) {
     hint = SpeechRecognition
-      ? "Subtitles on · headphones work best"
+      ? "Subtitles on · headphones work best · tap a word to learn it"
       : "Subtitles on · open in Chrome or Edge to send your own speech";
   }
 
@@ -521,7 +580,14 @@ function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
 
       {/* Name + timer / status */}
       <div className="vc-top">
-        <div className="vc-name">{peer}</div>
+        <div className="vc-name">
+          {peer}
+          {speaking && (
+            <span className="vc-speaking" title="Playing the translated voice">
+              🗣️
+            </span>
+          )}
+        </div>
         <div className="vc-sub">{subtitle}</div>
         {recError ? (
           <div className="vc-hint err">{recError}</div>
@@ -553,7 +619,15 @@ function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
           {captions.map((l) =>
             l.who === "peer" ? (
               <div className="vc-line" key={l.key}>
-                {l.translated}
+                {splitWords(l.translated).map((part, i) =>
+                  /^\s+$/.test(part) || !part ? (
+                    part
+                  ) : (
+                    <span className="vc-word" key={i} onClick={() => lookupWord(part)}>
+                      {part}
+                    </span>
+                  )
+                )}
                 {l.ok === false ? (
                   <small>(could not translate)</small>
                 ) : (
@@ -567,6 +641,23 @@ function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
             )
           )}
           {myInterim && <div className="vc-line me interim">You: {myInterim}</div>}
+        </div>
+      )}
+
+      {/* Tap-a-word meaning popup */}
+      {wordInfo && (
+        <div className="vc-popup" onClick={() => setWordInfo(null)}>
+          <b>{wordInfo.word}</b>
+          {wordInfo.loading ? (
+            <div className="mean">Looking it up…</div>
+          ) : wordInfo.error ? (
+            <div className="mean">Could not look that up right now.</div>
+          ) : (
+            <>
+              {wordInfo.pronunciation && <div className="pron">{wordInfo.pronunciation}</div>}
+              <div className="mean">{wordInfo.meaning}</div>
+            </>
+          )}
         </div>
       )}
 
@@ -607,7 +698,7 @@ function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
         >
           <Icon d={micOn ? ICONS.mic : ICONS.micOff} />
         </button>
-              <button
+        <button
           className={`vc-btn ${translateOn ? "" : "off"}`}
           onClick={() => setTranslateOn((on) => !on)}
           title={translateOn ? "Turn subtitles off" : "Turn subtitles on"}
@@ -628,6 +719,17 @@ function Video({ currentUser, language = "en", onLanguageChange = () => {} }) {
           <span style={{ fontSize: 20, lineHeight: 1 }}>{voiceOn ? "🔊" : "🔇"}</span>
           <span style={{ fontSize: 10, fontWeight: 700, lineHeight: 1 }}>
             {voiceOn ? "ON" : "OFF"}
+          </span>
+        </button>
+        <button
+          className="vc-btn"
+          onClick={() => setVoiceGender((g) => (g === "female" ? "male" : "female"))}
+          title={`AI voice: ${voiceGender === "female" ? "Female" : "Male"} (tap to switch)`}
+          style={{ flexDirection: "column", gap: 0 }}
+        >
+          <span style={{ fontSize: 18, lineHeight: 1 }}>{voiceGender === "female" ? "♀️" : "♂️"}</span>
+          <span style={{ fontSize: 9, fontWeight: 700, lineHeight: 1 }}>
+            {voiceGender === "female" ? "F" : "M"}
           </span>
         </button>
         <button
